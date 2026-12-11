@@ -12,11 +12,55 @@ struct IPFSDaemonHealthStatus: Sendable {
     }
 }
 
+private final class TrackedDaemonProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+
+    func set(_ process: Process?) {
+        lock.lock()
+        self.process = process
+        lock.unlock()
+    }
+
+    func get() -> Process? {
+        lock.lock()
+        let current = process
+        lock.unlock()
+        return current
+    }
+
+    func clearIfMatching(_ target: Process) {
+        lock.lock()
+        if process === target {
+            process = nil
+        }
+        lock.unlock()
+    }
+
+    func clearIfNotRunning() {
+        lock.lock()
+        if let current = process, !current.isRunning {
+            process = nil
+        }
+        lock.unlock()
+    }
+}
+
 actor IPFSDaemon {
     static let shared = IPFSDaemon()
 
+    private static let shutdownCommandTimeout: TimeInterval = 3.0
+    private static let daemonGracefulExitTimeout: TimeInterval = 2.0
+    private static let daemonTerminateGraceTimeout: TimeInterval = 1.0
+    private static let daemonKillWaitTimeout: TimeInterval = 0.5
+
     private var settingUp: Bool = false
+    private var launching: Bool = false
+    private var isTerminating: Bool = false
+    private var launchGeneration: UInt64 = 0
+    private var shutdownTask: Task<Void, Never>?
     private var daemonProcess: Process?
+    private let trackedDaemonProcess = TrackedDaemonProcessBox()
     private var swarmPort: UInt16!
     private var apiPort: UInt16!
     private var gatewayPort: UInt16!
@@ -303,13 +347,13 @@ actor IPFSDaemon {
         Self.logger.info("IPFS Setup Completed")
 
         if launch {
-            try? self.launch()
+            try? await self.launch()
         }
     }
 
     func healthStatus(apiPort: UInt16, gatewayPort: UInt16) -> IPFSDaemonHealthStatus {
         if let daemonProcess, !daemonProcess.isRunning {
-            self.daemonProcess = nil
+            clearDaemonProcess(daemonProcess)
         }
 
         let hasTrackedProcess = daemonProcess?.isRunning == true
@@ -322,13 +366,28 @@ actor IPFSDaemon {
         )
     }
 
-    func launch() throws {
+    func launch() async throws {
         Self.logger.info("Launching daemon")
+        if isTerminating {
+            Self.logger.info("Application is terminating, skipping daemon launch")
+            return
+        }
+        if let existingShutdown = shutdownTask {
+            await existingShutdown.value
+        }
+        if isTerminating {
+            Self.logger.info("Application is terminating, skipping daemon launch")
+            return
+        }
         if let daemonProcess, daemonProcess.isRunning {
             Self.logger.info("Daemon is already running")
             Task.detached(priority: .utility) {
                 await IPFSState.shared.updateStatus()
             }
+            return
+        }
+        if launching {
+            Self.logger.info("Daemon launch is already in progress")
             return
         }
         if swarmPort == nil || apiPort == nil || gatewayPort == nil {
@@ -338,7 +397,19 @@ actor IPFSDaemon {
             }
             throw PlanetError.IPFSError
         }
-        _ = try? IPFSCommand.shutdownDaemon().run()
+        launching = true
+        defer {
+            launching = false
+        }
+        launchGeneration &+= 1
+        let generation = launchGeneration
+        if Self.hasAPIFile() {
+            _ = await runShutdownCommand(timeout: Self.shutdownCommandTimeout)
+        }
+        if isTerminating || launchGeneration != generation {
+            Self.logger.info("Daemon launch superseded by shutdown or termination, aborting")
+            return
+        }
         do {
             Task { @MainActor in
                 IPFSState.shared.updateOperatingStatus(true)
@@ -374,7 +445,7 @@ actor IPFSDaemon {
                     }
                 }
             )
-            self.daemonProcess = launchedProcess
+            setDaemonProcess(launchedProcess)
         }
         catch {
             Self.logger.error(
@@ -392,30 +463,156 @@ actor IPFSDaemon {
         }
     }
 
-    func shutdown() throws {
+    func shutdown(forAppTermination: Bool = false) async throws {
+        launchGeneration &+= 1
+        if forAppTermination {
+            isTerminating = true
+        }
+        if let existingTask = shutdownTask {
+            await existingTask.value
+            return
+        }
+        let task = Task {
+            await self.performShutdown()
+        }
+        shutdownTask = task
+        await task.value
+        if shutdownTask == task {
+            shutdownTask = nil
+        }
+    }
+
+    nonisolated func forceTerminateTrackedDaemonForAppQuit() {
+        guard let process = trackedDaemonProcess.get(), process.isRunning else {
+            return
+        }
+        let pid = process.processIdentifier
+        guard pid > 0 else {
+            trackedDaemonProcess.clearIfMatching(process)
+            return
+        }
+        Self.logger.error("Force-killing IPFS daemon (pid \(pid)) after quit timeout")
+        IPFSLogger.log("[ERROR] Force-killing IPFS daemon (pid \(pid)) after quit timeout")
+        if process.isRunning {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
+        trackedDaemonProcess.clearIfMatching(process)
+    }
+
+    private func performShutdown() async {
         Self.logger.info("Shutting down daemon")
-        Task { @MainActor in
+        IPFSLogger.log("[DAEMON] Shutting down daemon")
+        await MainActor.run {
             IPFSState.shared.updateOperatingStatus(true)
         }
-        do {
-            let (ret, out, err) = try IPFSCommand.shutdownDaemon().run()
-            if ret == 0 {
-                Task { @MainActor in
-                    IPFSState.shared.updateOnlineStatus(false)
-                }
-                Self.logger.info("Daemon shut down")
-            }
-            else {
-                Self.logger.error(
-                    """
-                    Failed to shutdown daemon: process returned \(ret)
-                    [stdout]
-                    \(out.logFormat())
-                    [stderr]
-                    \(err.logFormat())
-                    """
+
+        if let daemonProcess, !daemonProcess.isRunning {
+            clearDaemonProcess(daemonProcess)
+        }
+
+        let trackedProcess = self.daemonProcess
+        let shouldAttemptShutdownCommand =
+            trackedProcess?.isRunning == true || Self.hasAPIFile()
+
+        var shutdownCommandSucceeded = false
+        if shouldAttemptShutdownCommand {
+            shutdownCommandSucceeded = await runShutdownCommand(
+                timeout: Self.shutdownCommandTimeout
+            )
+        } else {
+            Self.logger.info("No running IPFS daemon detected; skipping shutdown command")
+            IPFSLogger.log("[DAEMON] No running IPFS daemon detected; skipping shutdown command")
+        }
+
+        if let process = trackedProcess {
+            if shutdownCommandSucceeded && process.isRunning {
+                let exitedGracefully = await Self.waitForProcessExit(
+                    process,
+                    timeout: Self.daemonGracefulExitTimeout
                 )
+                if exitedGracefully {
+                    Self.logger.info("Daemon exited cleanly after shutdown command")
+                    IPFSLogger.log("[DAEMON] Daemon exited cleanly after shutdown command")
+                }
             }
+
+            if process.isRunning {
+                let pid = process.processIdentifier
+                Self.logger.warning(
+                    "IPFS daemon (pid \(pid)) is still running after shutdown command; sending SIGTERM"
+                )
+                IPFSLogger.log(
+                    "[ERROR] IPFS daemon (pid \(pid)) still running after shutdown command; sending SIGTERM"
+                )
+                process.terminate()
+
+                let exitedAfterTerm = await Self.waitForProcessExit(
+                    process,
+                    timeout: Self.daemonTerminateGraceTimeout
+                )
+                if !exitedAfterTerm && process.isRunning {
+                    Self.logger.error(
+                        "IPFS daemon (pid \(pid)) did not exit after SIGTERM; sending SIGKILL"
+                    )
+                    IPFSLogger.log(
+                        "[ERROR] IPFS daemon (pid \(pid)) did not exit after SIGTERM; sending SIGKILL"
+                    )
+                    let killPid = process.processIdentifier
+                    if killPid > 0 && process.isRunning {
+                        _ = Darwin.kill(killPid, SIGKILL)
+                        _ = await Self.waitForProcessExit(
+                            process,
+                            timeout: Self.daemonKillWaitTimeout
+                        )
+                    }
+                }
+            }
+
+            if !process.isRunning {
+                clearDaemonProcess(process)
+            }
+        }
+
+        let stillRunning = self.daemonProcess?.isRunning == true
+        if !stillRunning {
+            await MainActor.run {
+                IPFSState.shared.updateOnlineStatus(false)
+                IPFSState.shared.updateOperatingStatus(false)
+            }
+            Self.logger.info("Daemon shut down")
+            IPFSLogger.log("[DAEMON] Daemon shut down")
+        } else {
+            await MainActor.run {
+                IPFSState.shared.updateOperatingStatus(false)
+            }
+            Self.logger.error("IPFS daemon process is still running after forced shutdown attempts")
+            IPFSLogger.log(
+                "[ERROR] IPFS daemon process is still running after forced shutdown attempts"
+            )
+        }
+    }
+
+    @discardableResult
+    private func runShutdownCommand(timeout: TimeInterval) async -> Bool {
+        do {
+            let result = try await IPFSCommand.shutdownDaemon().run(timeout: timeout)
+            if result.timedOut {
+                Self.logger.error("Timed out waiting for ipfs shutdown after \(timeout)s")
+                return false
+            }
+            if result.ret == 0 {
+                return true
+            }
+            Self.logger.error(
+                """
+                Failed to shutdown daemon: process returned \(result.ret)
+                [stdout]
+                \(result.out.logFormat())
+                [stderr]
+                \(result.err.logFormat())
+                """
+            )
+            return false
         }
         catch {
             Self.logger.error(
@@ -424,18 +621,49 @@ actor IPFSDaemon {
                 cause: \(String(describing: error))
                 """
             )
-        }
-        Task { @MainActor in
-            IPFSState.shared.updateOperatingStatus(false)
+            return false
         }
     }
 
-    private func handleDaemonTermination(terminationStatus: Int) async {
-        if daemonProcess?.isRunning != true {
+    private func setDaemonProcess(_ process: Process) {
+        daemonProcess = process
+        trackedDaemonProcess.set(process)
+    }
+
+    private func clearDaemonProcess(_ process: Process) {
+        if daemonProcess === process {
             daemonProcess = nil
         }
+        trackedDaemonProcess.clearIfMatching(process)
+    }
 
+    private static func waitForProcessExit(_ process: Process, timeout: TimeInterval) async -> Bool {
+        if !process.isRunning {
+            return true
+        }
+        let clampedTimeout = timeout.isFinite ? min(max(timeout, 0), 86_400) : 1.0
+        let timeoutNanoseconds = UInt64(clampedTimeout * 1_000_000_000)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
+        while process.isRunning && DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if Task.isCancelled {
+                break
+            }
+        }
+        return !process.isRunning
+    }
+
+    private func handleDaemonTermination(terminationStatus: Int) async {
         Self.logger.info("Daemon process terminated with status \(terminationStatus)")
+        if let daemonProcess, daemonProcess.isRunning {
+            return
+        }
+        daemonProcess = nil
+        trackedDaemonProcess.clearIfNotRunning()
+
+        if shutdownTask != nil {
+            return
+        }
         await MainActor.run {
             IPFSState.shared.updateOnlineStatus(false)
             IPFSState.shared.updateOperatingStatus(false)
@@ -1039,9 +1267,13 @@ extension IPFSDaemon {
         }
     }
 
-    private static func hasDaemonControlPort(apiPort: UInt16) -> Bool {
+    private static func hasAPIFile() -> Bool {
         let apiFile = IPFSCommand.IPFSRepositoryPath.appendingPathComponent("api", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: apiFile.path) else {
+        return FileManager.default.fileExists(atPath: apiFile.path)
+    }
+
+    private static func hasDaemonControlPort(apiPort: UInt16) -> Bool {
+        guard hasAPIFile() else {
             return false
         }
         return isLoopbackPortReachable(port: apiPort)

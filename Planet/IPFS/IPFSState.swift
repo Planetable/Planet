@@ -23,6 +23,7 @@ class IPFSState: ObservableObject {
     @Published private(set) var serverInfo: ServerInfo?
     @Published private(set) var bandwidths: [Int: IPFSBandwidth] = [:]
     private var statusRetryTask: Task<Void, Never>?
+    private var isTerminating = false
 
     init() {
         debugPrint("IPFS State Manager Init")
@@ -64,12 +65,18 @@ class IPFSState: ObservableObject {
     }
 
     @MainActor
+    func prepareForTermination() {
+        isTerminating = true
+        cancelStatusRetry()
+    }
+
+    @MainActor
     func updateOnlineStatus(_ flag: Bool) {
         self.online = flag
         if flag {
             cancelStatusRetry()
         } else {
-            if shouldAutoLaunchDaemon() {
+            if !isTerminating && shouldAutoLaunchDaemon() {
                 scheduleOfflineRetryIfNeeded()
             } else {
                 cancelStatusRetry()

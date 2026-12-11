@@ -7,10 +7,41 @@ import Foundation
 import SwiftUI
 
 
+private final class CancellableTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var cancelled = false
+
+    func set(_ task: Task<Void, Never>) {
+        lock.lock()
+        let shouldCancel = cancelled
+        if !shouldCancel {
+            self.task = task
+        }
+        lock.unlock()
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = task
+        task = nil
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
 class PlanetStatusManager: ObservableObject {
     static let shared = PlanetStatusManager()
 
+    private static let terminationTimeoutNanoseconds: UInt64 = 8_000_000_000
+
     @Published private(set) var isClear: Bool = true
+    private var isTerminating: Bool = false
+    @MainActor private var didReplyToTermination: Bool = false
 
     @MainActor
     func updateStatus() {
@@ -27,6 +58,9 @@ class PlanetStatusManager: ObservableObject {
 
     // PlanetStatusManager controls current app termination status, if there're ongoing processes, notify user (with options) before termination.
     func reply() -> NSApplication.TerminateReply {
+        if isTerminating {
+            return .terminateLater
+        }
         if isClear {
             terminate()
         } else {
@@ -59,24 +93,61 @@ class PlanetStatusManager: ObservableObject {
     }
 
     private func terminate() {
+        guard !isTerminating else { return }
+        isTerminating = true
         debugPrint("Main application is terminating...")
-        Task.detached(priority: .userInitiated) {
+
+        if Thread.isMainThread {
+            ScheduledTasksManager.shared.stopTasks()
+        }
+
+        let shouldStopAPI = UserDefaults.standard.bool(forKey: .settingsAPIEnabled)
+        let cleanupTaskBox = CancellableTaskBox()
+
+        let timeoutTask = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: Self.terminationTimeoutNanoseconds)
+            guard !Task.isCancelled else { return }
+            debugPrint("Application termination timed out; forcing IPFS daemon exit and completing quit.")
+            cleanupTaskBox.cancel()
+            IPFSDaemon.shared.forceTerminateTrackedDaemonForAppQuit()
+            await MainActor.run {
+                self.finishTermination(timedOut: true)
+            }
+        }
+
+        let cleanupTask = Task.detached(priority: .userInitiated) {
+            await MainActor.run {
+                ScheduledTasksManager.shared.stopTasks()
+                IPFSState.shared.prepareForTermination()
+            }
             await withTaskGroup(of: Void.self) { group in
-                if UserDefaults.standard.bool(forKey: .settingsAPIEnabled) {
+                if shouldStopAPI {
                     group.addTask {
                         try? await PlanetAPIController.shared.stop(skipStatus: true)
                     }
                 }
                 group.addTask {
-                    try? await IPFSDaemon.shared.shutdown()
-                }
-                group.addTask {
-                    ScheduledTasksManager.shared.stopTasks()
+                    try? await IPFSDaemon.shared.shutdown(forAppTermination: true)
                 }
                 await group.waitForAll()
             }
-            await NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            timeoutTask.cancel()
+            await MainActor.run {
+                self.finishTermination(timedOut: false)
+            }
+        }
+        cleanupTaskBox.set(cleanupTask)
+    }
+
+    @MainActor
+    private func finishTermination(timedOut: Bool) {
+        guard !didReplyToTermination else { return }
+        didReplyToTermination = true
+        if timedOut {
+            debugPrint("Main application terminated after shutdown timeout")
+        } else {
             debugPrint("Main application terminated")
         }
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
     }
 }

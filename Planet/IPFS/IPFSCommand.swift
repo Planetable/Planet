@@ -1,5 +1,211 @@
 import Foundation
 
+struct IPFSCommandResult: Sendable {
+    let ret: Int
+    let out: Data
+    let err: Data
+    let timedOut: Bool
+}
+
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        let copy = data
+        lock.unlock()
+        return copy
+    }
+}
+
+private final class PipeEOFTracker: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var remainingPipes = 2
+
+    func markEOF() {
+        condition.lock()
+        if remainingPipes > 0 {
+            remainingPipes -= 1
+            if remainingPipes == 0 {
+                condition.broadcast()
+            }
+        }
+        condition.unlock()
+    }
+
+    func waitForAll(timeout: TimeInterval) {
+        let clamped = timeout.isFinite ? min(max(timeout, 0), 5.0) : 0.1
+        let deadline = Date(timeIntervalSinceNow: clamped)
+        condition.lock()
+        while remainingPipes > 0 {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        condition.unlock()
+    }
+}
+
+private final class AsyncProcessRunner: @unchecked Sendable {
+    private let process: Process
+    private let outputPipe: Pipe
+    private let errorPipe: Pipe
+    private let outputBuffer: LockedDataBuffer
+    private let errorBuffer: LockedDataBuffer
+    private let eofTracker: PipeEOFTracker
+    private let lock = NSLock()
+
+    private var continuation: CheckedContinuation<IPFSCommandResult, Never>?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var pendingResult: IPFSCommandResult?
+    private var didTimeOut = false
+    private var didFinish = false
+
+    init(
+        process: Process,
+        outputPipe: Pipe,
+        errorPipe: Pipe,
+        outputBuffer: LockedDataBuffer,
+        errorBuffer: LockedDataBuffer,
+        eofTracker: PipeEOFTracker
+    ) {
+        self.process = process
+        self.outputPipe = outputPipe
+        self.errorPipe = errorPipe
+        self.outputBuffer = outputBuffer
+        self.errorBuffer = errorBuffer
+        self.eofTracker = eofTracker
+    }
+
+    private static func clampedTimeout(
+        _ timeout: TimeInterval,
+        minimum: TimeInterval,
+        fallback: TimeInterval
+    ) -> TimeInterval {
+        guard timeout.isFinite else { return fallback }
+        return min(max(timeout, minimum), 86_400)
+    }
+
+    func attach(continuation: CheckedContinuation<IPFSCommandResult, Never>, timeout: TimeInterval) {
+        let clamped = Self.clampedTimeout(timeout, minimum: 0.1, fallback: 3.0)
+        lock.lock()
+        if let pendingResult {
+            self.pendingResult = nil
+            lock.unlock()
+            continuation.resume(returning: pendingResult)
+            return
+        }
+        self.continuation = continuation
+        let workItem: DispatchWorkItem?
+        if didFinish {
+            workItem = nil
+        } else {
+            let item = DispatchWorkItem { [weak self] in
+                self?.terminateForTimeout()
+            }
+            self.timeoutWorkItem = item
+            workItem = item
+        }
+        lock.unlock()
+
+        if let workItem {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + clamped,
+                execute: workItem
+            )
+        }
+    }
+
+    func handleProcessTermination(status: Int) {
+        finish(status: status)
+    }
+
+    func terminateForTimeout() {
+        lock.lock()
+        if didFinish || didTimeOut {
+            lock.unlock()
+            return
+        }
+        didTimeOut = true
+        let workItem = timeoutWorkItem
+        timeoutWorkItem = nil
+        lock.unlock()
+
+        workItem?.cancel()
+
+        if process.isRunning {
+            process.terminate()
+            if !waitForExit(timeout: 0.5) && process.isRunning {
+                let pid = process.processIdentifier
+                if pid > 0 && process.isRunning {
+                    _ = Darwin.kill(pid, SIGKILL)
+                    _ = waitForExit(timeout: 0.5)
+                }
+            }
+        }
+
+        finish(status: -1)
+    }
+
+    private func waitForExit(timeout: TimeInterval) -> Bool {
+        let clamped = Self.clampedTimeout(timeout, minimum: 0.0, fallback: 0.5)
+        let timeoutNanoseconds = UInt64(clamped * 1_000_000_000)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
+        while process.isRunning && DispatchTime.now().uptimeNanoseconds < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return !process.isRunning
+    }
+
+    private func finish(status: Int) {
+        lock.lock()
+        if didFinish {
+            lock.unlock()
+            return
+        }
+        didFinish = true
+        let timedOut = didTimeOut
+        let workItem = timeoutWorkItem
+        timeoutWorkItem = nil
+        lock.unlock()
+
+        workItem?.cancel()
+        if !timedOut {
+            eofTracker.waitForAll(timeout: 0.1)
+        }
+        outputPipe.fileHandleForReading.readabilityHandler = nil
+        errorPipe.fileHandleForReading.readabilityHandler = nil
+        process.terminationHandler = nil
+
+        let result = IPFSCommandResult(
+            ret: status,
+            out: outputBuffer.snapshot(),
+            err: errorBuffer.snapshot(),
+            timedOut: timedOut
+        )
+
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        let lateWorkItem = self.timeoutWorkItem
+        self.timeoutWorkItem = nil
+        if continuation == nil {
+            self.pendingResult = result
+        }
+        lock.unlock()
+
+        lateWorkItem?.cancel()
+        continuation?.resume(returning: result)
+    }
+}
+
 struct IPFSCommand {
     // executables are under <project_root>/Planet/IPFS/go-ipfs-executables
     // version: 0.16.0, last updated 2022-10-04
@@ -135,6 +341,112 @@ struct IPFSCommand {
         }
 
         return process
+    }
+
+    @discardableResult
+    func run(timeout: TimeInterval) async throws -> IPFSCommandResult {
+        let process = Process()
+        process.executableURL = IPFSCommand.IPFSExecutablePath
+        process.arguments = arguments
+
+        var env = ProcessInfo.processInfo.environment
+        env["IPFS_PATH"] = IPFSCommand.IPFSRepositoryPath.path
+        process.environment = env
+
+        let outputPipe = Pipe()
+        let outputBuffer = LockedDataBuffer()
+        let eofTracker = PipeEOFTracker()
+        outputPipe.fileHandleForReading.readabilityHandler = { handler in
+            let data = handler.availableData
+            guard !data.isEmpty else {
+                handler.readabilityHandler = nil
+                eofTracker.markEOF()
+                return
+            }
+            outputBuffer.append(data)
+        }
+        process.standardOutput = outputPipe
+
+        let errorPipe = Pipe()
+        let errorBuffer = LockedDataBuffer()
+        errorPipe.fileHandleForReading.readabilityHandler = { handler in
+            let data = handler.availableData
+            guard !data.isEmpty else {
+                handler.readabilityHandler = nil
+                eofTracker.markEOF()
+                return
+            }
+            errorBuffer.append(data)
+        }
+        process.standardError = errorPipe
+
+        let runner = AsyncProcessRunner(
+            process: process,
+            outputPipe: outputPipe,
+            errorPipe: errorPipe,
+            outputBuffer: outputBuffer,
+            errorBuffer: errorBuffer,
+            eofTracker: eofTracker
+        )
+        process.terminationHandler = { terminatedProcess in
+            runner.handleProcessTermination(status: Int(terminatedProcess.terminationStatus))
+        }
+
+        IPFSLogger.log("[COMMAND] \(commandDescription)")
+        do {
+            try process.run()
+        } catch {
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            errorPipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            throw error
+        }
+
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                runner.attach(continuation: continuation, timeout: timeout)
+            }
+        } onCancel: {
+            DispatchQueue.global(qos: .userInitiated).async {
+                runner.terminateForTimeout()
+            }
+        }
+
+        if result.timedOut {
+            logTimeout(
+                commandDescription: commandDescription,
+                timeout: timeout,
+                stdout: result.out,
+                stderr: result.err
+            )
+        } else {
+            logCompletion(
+                commandDescription: commandDescription,
+                status: result.ret,
+                stdout: result.out,
+                stderr: result.err
+            )
+        }
+
+        return result
+    }
+
+    private func logTimeout(
+        commandDescription: String,
+        timeout: TimeInterval,
+        stdout: Data,
+        stderr: Data
+    ) {
+        let stdoutText = stdout.logFormat().trim()
+        let stderrText = stderr.logFormat().trim()
+
+        IPFSLogger.log("[ERROR] Command timed out after \(timeout)s: \(commandDescription)")
+        if !stdoutText.isEmpty {
+            IPFSLogger.log("[ERROR] [stdout] \(stdoutText)")
+        }
+        if !stderrText.isEmpty {
+            IPFSLogger.log("[ERROR] [stderr] \(stderrText)")
+        }
     }
 
     private func logCompletion(commandDescription: String, status: Int, stdout: Data, stderr: Data) {
