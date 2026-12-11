@@ -1,4 +1,4 @@
-- Use Xcode at `/Applications/Xcode.app/`, if not found, then try `/Applications/Xcode-16.4.0.app/`
+- Use Xcode at `/Applications/Xcode.app/`
 - Must compile for macOS 12. Use `#available` / `@available` to adopt newer APIs (e.g. macOS 13, 14, 26) while maintaining macOS 12 compatibility, with graceful fallbacks for older versions.
 - AI related features debug log `planet-ai-debug.log` can be found at `~/Library/Containers/xyz.planetable.Planet/Data/tmp/planet-ai-debug.log`
 - Sandbox-safe app logs should be written with `NSTemporaryDirectory()`; in Planet this resolves under `~/Library/Containers/xyz.planetable.Planet/Data/tmp/` (for example `planet-ai-debug.log`, `video.log`)
